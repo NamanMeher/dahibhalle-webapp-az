@@ -14,7 +14,7 @@ All data in `data/knowledge-base.json` is fictional dummy data.
 ## How changes reach Azure (GitHub first)
 
 ```
-feature branch ──push──> Pull request ──CI──> tests + Azure what-if (nothing changes in Azure)
+feature branch ──push──> Pull request ──CI──> tests + Azure what-if (when configured)
                                     │
                                  merge
                                     ▼
@@ -24,7 +24,7 @@ GitHub is the source of truth: nobody deploys from a laptop once this is set up.
 
 | Path | Purpose |
 |---|---|
-| `.github/workflows/ci.yml` | On every pull request: unit tests, JSON/script checks, Azure what-if summary |
+| `.github/workflows/ci.yml` | On every pull request: unit tests and JSON/script checks, plus an Azure what-if summary when OIDC is configured |
 | `.github/workflows/deploy.yml` | On merge to `main`: deploy, purge CDN (optional), score the assistant |
 | `scripts/setup-github-oidc.sh` | One-time: deployment identity + GitHub secrets/variables, no passwords stored |
 | `tests/` | Offline tests with fake Azure OpenAI and Cosmos DB (`pytest -q tests`) |
@@ -44,6 +44,10 @@ gh auth login
 bash scripts/setup-github-oidc.sh <resource-group> <region> <owner/repo> <your-email> <name-prefix> [https://your-custom-domain]
 ```
 Use the **same resource group and name prefix as v1** so the upgrade happens in place.
+The Azure what-if preview needs the `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID` Actions secrets
+set up by the script. CI reports the preview as skipped if none are available (including on fork pull requests),
+and fails with a configuration error if only some are available. The preview does not change Azure resources.
+
 Optional: add `CDN_TYPE` (`afd` or `cdn`), `CDN_PROFILE`, `CDN_ENDPOINT` (and `CDN_RESOURCE_GROUP`) as repository
 variables so each deploy purges the CDN. Optional: add required reviewers to the `production` environment to approve each deploy.
 
@@ -55,7 +59,7 @@ Manual deploys take the same array as the sixth argument of `deploy.sh`.
 ## Day-to-day
 
 1. Create a branch, change code or `data/knowledge-base.json`, push, open a pull request.
-2. Read the CI summary: tests, then the list of Azure changes. A `Delete` is flagged **WARNING**.
+2. Read the CI summary: tests, then the list of proposed Azure changes if the preview ran. A `Delete` is flagged **WARNING**.
 3. Merge. The Deploy workflow runs and fails if the assistant scores below 12 of 13.
 
 Manual deploy is still possible (`./deploy.sh <rg> <region> <email> <prefix> [domain] [extra-origins-json]` after `az login`), but avoid it once GitHub is set up.

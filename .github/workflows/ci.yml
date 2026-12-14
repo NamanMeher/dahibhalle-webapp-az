@@ -1,4 +1,4 @@
-# Runs on every pull request: offline tests, then an Azure what-if preview of the infrastructure changes.
+# Runs offline tests on every pull request, then previews infrastructure changes when Azure OIDC is configured.
 # Nothing in Azure is changed by this workflow.
 name: CI
 
@@ -8,7 +8,6 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write   # Azure sign-in with OpenID Connect (no stored passwords)
   contents: read
 
 jobs:
@@ -36,14 +35,36 @@ jobs:
     name: Azure what-if preview
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
+      - name: Check Azure OIDC configuration
+        id: oidc
+        env:
+          HAS_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID != '' }}
+          HAS_TENANT_ID: ${{ secrets.AZURE_TENANT_ID != '' }}
+          HAS_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID != '' }}
+        run: |
+          if [[ "$HAS_CLIENT_ID" == false && "$HAS_TENANT_ID" == false && "$HAS_SUBSCRIPTION_ID" == false ]]; then
+            echo "::notice::Azure what-if skipped: no Azure OIDC secrets are available."
+            echo "Azure what-if skipped: no Azure OIDC secrets are available. See One-time setup in README.md." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$HAS_CLIENT_ID" == true && "$HAS_TENANT_ID" == true && "$HAS_SUBSCRIPTION_ID" == true ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Azure what-if requires all three Actions secrets: AZURE_CLIENT_ID, AZURE_TENANT_ID, and AZURE_SUBSCRIPTION_ID."
+            exit 1
+          fi
       - uses: actions/checkout@v4
+        if: steps.oidc.outputs.enabled == 'true'
       - uses: azure/login@v2
+        if: steps.oidc.outputs.enabled == 'true'
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: What-if
+        if: steps.oidc.outputs.enabled == 'true'
         env:
           RG: ${{ vars.AZURE_RESOURCE_GROUP }}
           PREFIX: ${{ vars.NAME_PREFIX }}
