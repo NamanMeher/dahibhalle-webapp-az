@@ -52,6 +52,7 @@ jobs:
           PREFIX: ${{ vars.NAME_PREFIX }}
           ORIGIN: ${{ vars.CUSTOM_DOMAIN_ORIGIN }}
           EXTRA_ORIGINS: ${{ vars.WEBSITE_CUSTOM_ORIGINS }}
+          OPENAI_LOCATION: ${{ vars.OPENAI_LOCATION }}
         run: bash deploy.sh "$RG" "$REGION" "$EMAIL" "$PREFIX" "$ORIGIN" "${EXTRA_ORIGINS:-[]}"
 
       - name: Purge CDN cache

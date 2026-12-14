@@ -73,10 +73,12 @@ jobs:
           EXTRA_ORIGINS: ${{ vars.WEBSITE_CUSTOM_ORIGINS }}
           DEPLOYER: ${{ vars.AZURE_DEPLOYER_PRINCIPAL_ID }}
           VIEWER: ${{ vars.AZURE_VIEWER_PRINCIPAL_ID }}
+          OPENAI_LOCATION: ${{ vars.OPENAI_LOCATION }}
         run: |
           az deployment group what-if -g "$RG" -n main --template-file infra/azuredeploy.json \
             --parameters namePrefix="$PREFIX" publisherEmail="$EMAIL" customDomainOrigin="$ORIGIN" \
                          websiteCustomOrigins="${EXTRA_ORIGINS:-[]}" \
+                         ${OPENAI_LOCATION:+"openAiLocation=$OPENAI_LOCATION"} \
                          deployerPrincipalId="$DEPLOYER" viewerPrincipalId="$VIEWER" \
             --exclude-change-types NoChange Ignore --no-pretty-print > whatif.json
           python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
