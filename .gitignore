@@ -1,13 +1,8 @@
-# Generated at deploy time — contains the website API key, never commit
-web/config.js
-
-# Deployment artifacts
 function.zip
-
-# Local Azure Functions settings (may contain secrets)
-local.settings.json
-
-# Python
+.build/
 __pycache__/
 *.pyc
 .venv/
+.pytest_cache/
+local.settings.json
+whatif.json

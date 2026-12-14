@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Contact us</title>
+  <title>Acme Cloud Co. – Ask us or contact us</title>
   <style>
     :root { --accent: #0b62d6; --text: #1f2328; --muted: #5b6470; --line: #c9ced6; }
     * { box-sizing: border-box; }
@@ -22,13 +22,37 @@
     .status.ok { display: block; background: #e7f6ec; border: 1px solid #9bd3ad; }
     .status.err { display: block; background: #fdecec; border: 1px solid #f1a5a5; }
     .status ul { margin: .25rem 0 0; padding-left: 1.2rem; }
+    .ask { margin-bottom: 2rem; padding-bottom: 2rem; border-bottom: 1px solid #e3e6ea; }
+    .ask-row { display: flex; gap: .5rem; margin-top: .35rem; }
+    .ask-row input { margin-top: 0; }
+    .ask-row button { margin-top: 0; width: auto; padding: 0 1.2rem; white-space: nowrap; }
+    .answer { margin-top: 1rem; padding: 1rem; border-radius: 8px; background: #f1f6fe; border: 1px solid #c8dafa; display: none; white-space: pre-wrap; line-height: 1.5; }
+    .answer.show { display: block; }
+    .answer.muted { background: #f6f8fa; border-color: #e3e6ea; }
+    .sources { margin: .75rem 0 0; padding: 0; list-style: none; font-size: .875rem; color: var(--muted); white-space: normal; }
+    .sources li::before { content: "Source "; }
+    .hint { margin: .4rem 0 0; font-size: .875rem; color: var(--muted); }
     @media (max-width: 600px) { main { margin: 1rem; padding: 1.25rem; } }
   </style>
   <script src="config.js"></script>
 </head>
 <body>
   <main>
-    <h1>Contact us</h1>
+    <section class="ask" aria-labelledby="ask-title">
+      <h1 id="ask-title">Ask Acme</h1>
+      <p class="lead">Ask about our services, prices, offices or support. Answers come from our help articles.</p>
+      <form id="ask-form" novalidate>
+        <label for="question">Your question</label>
+        <div class="ask-row">
+          <input id="question" name="question" maxlength="500" placeholder="e.g. How much is the Growth plan?" autocomplete="off" required>
+          <button id="ask-btn" type="submit">Ask</button>
+        </div>
+        <p class="hint">AI-generated from our help articles. For anything else, use the form below.</p>
+      </form>
+      <div id="answer" class="answer" role="status" aria-live="polite"></div>
+    </section>
+
+    <h2>Contact us</h2>
     <p class="lead">Send us a message and we'll get back to you.</p>
     <form id="contact-form" novalidate>
       <label for="name">Name</label>
@@ -53,6 +77,48 @@
     </form>
   </main>
   <script>
+    (function () {
+      const cfg = window.APP_CONFIG || {};
+      const askUrl = cfg.askUrl || (cfg.apiUrl ? cfg.apiUrl.replace(/\/submit$/, "/ask") : "");
+      const askForm = document.getElementById("ask-form");
+      const askBtn = document.getElementById("ask-btn");
+      const box = document.getElementById("answer");
+
+      function showAnswer(text, sources, muted) {
+        box.className = "answer show" + (muted ? " muted" : "");
+        box.textContent = text;
+        if (sources && sources.length) {
+          const ul = document.createElement("ul");
+          ul.className = "sources";
+          sources.forEach(function (s) { const li = document.createElement("li"); li.textContent = "[" + s.n + "] " + s.title; ul.appendChild(li); });
+          box.appendChild(ul);
+        }
+      }
+
+      askForm.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        const question = askForm.question.value.trim();
+        if (question.length < 3) { showAnswer("Please type a question (at least 3 characters).", null, true); return; }
+        if (!askUrl) { showAnswer("The assistant isn't configured yet (config.js is missing).", null, true); return; }
+        askBtn.disabled = true; askBtn.textContent = "Thinking…";
+        showAnswer("Looking through our help articles…", null, true);
+        try {
+          const resp = await fetch(askUrl + "?subscription-key=" + encodeURIComponent(cfg.apiKey || ""), {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question: question })
+          });
+          const body = await resp.json().catch(function () { return {}; });
+          if (resp.ok) showAnswer(body.answer || "No answer.", body.sources, !body.grounded);
+          else if (resp.status === 429) showAnswer("Too many questions right now. Please try again in a minute.", null, true);
+          else if (resp.status === 400) showAnswer((body.errors || ["Please rephrase your question."]).join(" "), null, true);
+          else showAnswer(body.error || "The assistant is unavailable right now. Please use the contact form below.", null, true);
+        } catch (e) {
+          showAnswer("Could not reach the assistant. Check your connection and try again.", null, true);
+        } finally {
+          askBtn.disabled = false; askBtn.textContent = "Ask";
+        }
+      });
+    })();
+
     (function () {
       const form = document.getElementById("contact-form");
       const button = document.getElementById("submit");

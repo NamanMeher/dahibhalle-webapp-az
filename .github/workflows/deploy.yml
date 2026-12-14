@@ -1,0 +1,75 @@
+# Runs when code is merged to main (or by hand): deploys everything with deploy.sh,
+# refreshes the CDN, and scores the live assistant with eval.py.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "function/**"
+      - "web/**"
+      - "data/**"
+      - "deploy.sh"
+      - "ingest.py"
+      - "eval.py"
+      - "requirements-tools.txt"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production   # add required reviewers on this environment to approve each deploy
+    timeout-minutes: 60
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy infrastructure, function, knowledge base and website
+        env:
+          DEPLOYER_PRINCIPAL_ID: ${{ vars.AZURE_DEPLOYER_PRINCIPAL_ID }}
+          VIEWER_PRINCIPAL_ID: ${{ vars.AZURE_VIEWER_PRINCIPAL_ID }}
+          REGION: ${{ vars.AZURE_REGION }}
+          EMAIL: ${{ vars.PUBLISHER_EMAIL }}
+          PREFIX: ${{ vars.NAME_PREFIX }}
+          ORIGIN: ${{ vars.CUSTOM_DOMAIN_ORIGIN }}
+          EXTRA_ORIGINS: ${{ vars.WEBSITE_CUSTOM_ORIGINS }}
+        run: bash deploy.sh "$RG" "$REGION" "$EMAIL" "$PREFIX" "$ORIGIN" "${EXTRA_ORIGINS:-[]}"
+
+      - name: Purge CDN cache
+        if: ${{ vars.CDN_ENDPOINT != '' }}
+        env:
+          CDN_TYPE: ${{ vars.CDN_TYPE }}            # "afd" (Front Door) or "cdn" (classic CDN)
+          CDN_RG: ${{ vars.CDN_RESOURCE_GROUP }}
+          CDN_PROFILE: ${{ vars.CDN_PROFILE }}
+          CDN_ENDPOINT: ${{ vars.CDN_ENDPOINT }}
+        run: |
+          CDN_RG="${CDN_RG:-$RG}"
+          if [ "$CDN_TYPE" = "afd" ]; then
+            az afd endpoint purge -g "$CDN_RG" --profile-name "$CDN_PROFILE" --endpoint-name "$CDN_ENDPOINT" --content-paths '/*'
+          else
+            az cdn endpoint purge -g "$CDN_RG" --profile-name "$CDN_PROFILE" -n "$CDN_ENDPOINT" --content-paths '/*'
+          fi
+
+      - name: Score the assistant (needs 12 of 13)
+        run: |
+          out() { az deployment group show -g "$RG" -n main --query "properties.outputs.$1.value" -o tsv; }
+          python3 eval.py --ask-url "$(out askEndpoint)" --key "$(out websiteApiKey)" --min-pass 12

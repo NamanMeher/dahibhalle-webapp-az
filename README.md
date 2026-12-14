@@ -1,55 +1,91 @@
-# Serverless contact form on Azure
+# Acme Cloud Co. website: contact form + "Ask Acme" RAG assistant (v2/v3 POC)
 
 ```
-Browser ──> Blob Storage static website (index.html)
-        ──HTTPS──> API Management (Consumption): CORS, rate limit
-        ──HTTPS + secret header──> Azure Functions (Python, Flex Consumption): validation
-        ──managed identity──> Cosmos DB (serverless): container "contacts"
+Browser ─> Blob static website (index.html: Ask box + contact form)
+        ─> API Management (Consumption): CORS, rate limit, subscription key
+        ─> Azure Functions (Python, Flex Consumption)
+             /api/ask    v2: question -> embedding -> Cosmos DB vector search -> Azure OpenAI answer with sources
+             /api/submit v1: save the contact form; v3: also save an AI draft reply for staff
+        ─> Cosmos DB (serverless): "contacts" (form data) + "kb" (knowledge base with vectors)
+        ─> Azure OpenAI: "embedding" (text-embedding-3-small) + "chat" (gpt-5-mini)
 ```
-Everything is pay-per-use. There are no servers or always-on plans.
+All data in `data/knowledge-base.json` is fictional dummy data.
 
-## What's in this folder
+## How changes reach Azure (GitHub first)
+
+```
+feature branch ──push──> Pull request ──CI──> tests + Azure what-if (when configured)
+                                    │
+                                 merge
+                                    ▼
+                    main ──Deploy workflow──> deploy.sh -> CDN purge -> eval.py (needs 12/13)
+```
+GitHub is the source of truth: nobody deploys from a laptop once this is set up.
 
 | Path | Purpose |
 |---|---|
-| `deploy.sh` | One command that creates and deploys everything |
-| `infra/azuredeploy.json` | ARM template for all Azure resources |
-| `function/function_app.py` | `POST /api/submit`: validates name, email, city, message and saves them to Cosmos DB |
-| `function/host.json`, `requirements.txt` | Functions runtime settings and dependencies |
-| `web/index.html` | The form page (HTML, CSS and JavaScript in one file) |
-| `web/config.js` | API address and key for the page. `deploy.sh` writes this for you. |
+| `.github/workflows/ci.yml` | On every pull request: unit tests and JSON/script checks, plus an Azure what-if summary when OIDC is configured |
+| `.github/workflows/deploy.yml` | On merge to `main`: deploy, purge CDN (optional), score the assistant |
+| `scripts/setup-github-oidc.sh` | One-time: deployment identity + GitHub secrets/variables, no passwords stored |
+| `tests/` | Offline tests with fake Azure OpenAI and Cosmos DB (`pytest -q tests`) |
+| `deploy.sh` | Deploys resources, function code, knowledge base and website (run by the workflow) |
+| `infra/azuredeploy.json` | ARM template (v1 resources + Azure OpenAI, vector-enabled `kb` container, `/ask` API) |
+| `function/function_app.py`, `function/rag.py` | HTTP functions `ask` and `submit`; retrieval and prompts |
+| `data/knowledge-base.json` | 16 dummy help articles: the assistant's only knowledge |
+| `ingest.py` | Embeds the knowledge base into Cosmos DB (run by deploy.sh) |
+| `data/eval-questions.json`, `eval.py` | 13 test questions and the scorer |
+| `web/index.html`, `web/config.js` | The page; `config.js` stays a placeholder in Git, deploy.sh writes the real one at deploy time |
 
-## Deploy (about 10 minutes, mostly API Management)
-
-Easiest: open **Azure Cloud Shell (Bash)** in the portal, upload this folder (or the zip, then `unzip`), and run:
-
-```bash
-cd serverless-form
-chmod +x deploy.sh
-./deploy.sh rg-contact-form eastus you@example.com
-```
-
-Arguments: resource group, region, your email (used as the API Management publisher contact), and an optional name prefix (default `form`).
-At the end it prints the website address. Open it and submit the form.
-
-**See the data:** Azure portal > your Cosmos DB account > **Data Explorer** > `appdb` > `contacts` > Items.
-
-## Updating
-
-- **Changed the page?** Rerun `./deploy.sh` with the same arguments, or upload only the web files:
-  `az storage blob upload-batch --account-name <webStorageName> --auth-mode key -d '$web' -s web --overwrite`
-- **Changed the function?** Rerun `./deploy.sh`.
-
-## Security and cost notes
-
-- The browser key in `config.js` is public by design: anyone can read it in the page source. It isn't a secret. It identifies the website so API Management can apply the overall rate limit (`maxSubmissionsPerMinute`, default 30/min). Only your website's address is allowed by CORS.
-- The function rejects any call that doesn't come through API Management (secret `x-apim-secret` header).
-- A hidden "honeypot" field catches simple bots. For heavier spam, add a CAPTCHA (e.g. Cloudflare Turnstile or reCAPTCHA) and verify it in the function.
-- No storage or Cosmos keys are used by the function. It uses a managed identity.
-- Region must support Functions **Flex Consumption** and API Management **Consumption** (eastus, eastus2 and westeurope do).
-
-## Remove everything
+## One-time setup
 
 ```bash
-az group delete -n rg-contact-form --yes
+az login
+gh auth login
+bash scripts/setup-github-oidc.sh <resource-group> <region> <owner/repo> <your-email> <name-prefix> [https://your-custom-domain]
 ```
+Use the **same resource group and name prefix as v1** so the upgrade happens in place.
+The Azure what-if preview needs the `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID` Actions secrets
+set up by the script. CI reports the preview as skipped if none are available (including on fork pull requests),
+and fails with a configuration error if only some are available. The preview does not change Azure resources.
+
+Optional: add `CDN_TYPE` (`afd` or `cdn`), `CDN_PROFILE`, `CDN_ENDPOINT` (and `CDN_RESOURCE_GROUP`) as repository
+variables so each deploy purges the CDN. Optional: add required reviewers to the `production` environment to approve each deploy.
+
+If the site answers on more than one custom origin (e.g. apex and www), set `CUSTOM_DOMAIN_ORIGIN` to the main one and
+add the rest as a JSON array in the `WEBSITE_CUSTOM_ORIGINS` repository variable so CORS allows them all. For example:
+`CUSTOM_DOMAIN_ORIGIN=https://www.dahibhalle.com` and `WEBSITE_CUSTOM_ORIGINS=["https://dahibhalle.com"]`.
+Manual deploys take the same array as the sixth argument of `deploy.sh`.
+
+## Day-to-day
+
+1. Create a branch, change code or `data/knowledge-base.json`, push, open a pull request.
+2. Read the CI summary: tests, then the list of proposed Azure changes if the preview ran. A `Delete` is flagged **WARNING**.
+3. Merge. The Deploy workflow runs and fails if the assistant scores below 12 of 13.
+
+Manual deploy is still possible (`./deploy.sh <rg> <region> <email> <prefix> [domain] [extra-origins-json]` after `az login`), but avoid it once GitHub is set up.
+
+## Change what the assistant knows
+
+Edit `data/knowledge-base.json` (and add matching questions to `data/eval-questions.json`) in a pull request.
+Merging it re-runs ingestion automatically. Chunks of removed documents are deleted.
+
+## See the v3 draft replies
+
+Cosmos DB > Data Explorer > `appdb` > `contacts`. Each new item has `draftReply.text` and `draftReply.sources`.
+Drafts are for staff only; visitors never see them.
+
+## Settings you may tune (Function App > Environment variables)
+
+| Setting | Default | Effect |
+|---|---|---|
+| `RAG_TOP_K` | 4 | Chunks sent to the model per question |
+| `RAG_MIN_SCORE` | 0.25 | Minimum similarity; below it the assistant says "I don't know" without calling the model |
+| `RAG_REASONING_EFFORT` | low | Model reasoning effort (low = faster, cheaper) |
+
+## Notes
+
+- Models: `gpt-5-mini` 2025-08-07 and `text-embedding-3-small` 1. Change with the `chatModelName`/`chatModelVersion`
+  template parameters if your region lacks them or they near retirement.
+- No keys: the function uses a managed identity for Cosmos DB and Azure OpenAI; `ingest.py` uses your `az login`.
+- Vector search is switched on for the Cosmos account by the template. It can take up to 15 minutes; `deploy.sh` retries once.
+- Remove everything: `az group delete -n <resource-group> --yes`

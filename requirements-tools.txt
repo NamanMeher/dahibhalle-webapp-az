@@ -1,0 +1,3 @@
+azure-identity>=1.17
+azure-cosmos>=4.9
+openai>=1.68
