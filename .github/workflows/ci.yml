@@ -1,0 +1,68 @@
+# Runs on every pull request: offline tests, then an Azure what-if preview of the infrastructure changes.
+# Nothing in Azure is changed by this workflow.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # Azure sign-in with OpenID Connect (no stored passwords)
+  contents: read
+
+jobs:
+  test:
+    name: Tests and checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r function/requirements.txt pytest
+      - name: Unit tests (fake Azure services, no cloud calls)
+        run: pytest -q tests
+      - name: Check JSON and scripts
+        run: |
+          python -m json.tool infra/azuredeploy.json > /dev/null
+          python -m json.tool data/knowledge-base.json > /dev/null
+          python -m json.tool data/eval-questions.json > /dev/null
+          bash -n deploy.sh
+          python -m py_compile ingest.py eval.py function/function_app.py function/rag.py
+
+  what-if:
+    name: Azure what-if preview
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: What-if
+        env:
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+          PREFIX: ${{ vars.NAME_PREFIX }}
+          EMAIL: ${{ vars.PUBLISHER_EMAIL }}
+          ORIGIN: ${{ vars.CUSTOM_DOMAIN_ORIGIN }}
+          EXTRA_ORIGINS: ${{ vars.WEBSITE_CUSTOM_ORIGINS }}
+          DEPLOYER: ${{ vars.AZURE_DEPLOYER_PRINCIPAL_ID }}
+          VIEWER: ${{ vars.AZURE_VIEWER_PRINCIPAL_ID }}
+        run: |
+          az deployment group what-if -g "$RG" -n main --template-file infra/azuredeploy.json \
+            --parameters namePrefix="$PREFIX" publisherEmail="$EMAIL" customDomainOrigin="$ORIGIN" \
+                         websiteCustomOrigins="${EXTRA_ORIGINS:-[]}" \
+                         deployerPrincipalId="$DEPLOYER" viewerPrincipalId="$VIEWER" \
+            --exclude-change-types NoChange Ignore --no-pretty-print > whatif.json
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json
+          changes = json.load(open("whatif.json")).get("changes", [])
+          print(f"## Azure what-if: {len(changes)} change(s)\n\n| Change | Resource |\n|---|---|")
+          for c in sorted(changes, key=lambda c: c["changeType"]):
+              flag = " **WARNING**" if c["changeType"] == "Delete" else ""
+              print(f"| {c['changeType']}{flag} | {c['resourceId'].split('/providers/')[-1]} |")
+          PY

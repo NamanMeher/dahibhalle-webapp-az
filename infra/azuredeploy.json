@@ -2,7 +2,7 @@
   "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
   "contentVersion": "1.0.0.0",
   "metadata": {
-    "description": "Fully serverless contact form: Blob Storage static website -> API Management (Consumption) -> Azure Functions (Python, Flex Consumption) -> Cosmos DB (serverless)."
+    "description": "v2/v3: serverless contact form + RAG assistant. Blob static website -> API Management (Consumption) -> Azure Functions (Python, Flex Consumption) -> Cosmos DB (serverless, vector search) + Azure OpenAI."
   },
   "parameters": {
     "namePrefix": {
@@ -63,11 +63,77 @@
       "type": "string",
       "defaultValue": "contacts"
     },
-    "dataViewerPrincipalId": {
+    "deployerPrincipalId": {
       "type": "string",
       "defaultValue": "",
       "metadata": {
-        "description": "Optional: your Entra user object ID, so you can browse the Cosmos data in the portal (Data Explorer). Get it with: az ad signed-in-user show --query id -o tsv"
+        "description": "Your Entra user object ID. Lets you load the knowledge base (ingest.py) and browse Cosmos data in Data Explorer. Get it with: az ad signed-in-user show --query id -o tsv"
+      }
+    },
+    "viewerPrincipalId": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional: an Entra user object ID that gets read-only access to Cosmos DB data (Data Explorer), e.g. yours when GitHub Actions deploys."
+      }
+    },
+    "customDomainOrigin": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Your website's custom domain origin, e.g. https://www.example.com (no trailing slash). Leave empty if you only use the storage web address."
+      }
+    },
+    "websiteCustomOrigins": {
+      "type": "array",
+      "defaultValue": [],
+      "metadata": {
+        "description": "Additional exact HTTPS origins allowed to submit the form, without paths or trailing slashes."
+      }
+    },
+    "kbContainerName": {
+      "type": "string",
+      "defaultValue": "kb"
+    },
+    "openAiLocation": {
+      "type": "string",
+      "defaultValue": "[parameters('location')]",
+      "metadata": {
+        "description": "Region for Azure OpenAI. Must offer Global Standard deployments of the models below."
+      }
+    },
+    "chatModelName": {
+      "type": "string",
+      "defaultValue": "gpt-5-mini"
+    },
+    "chatModelVersion": {
+      "type": "string",
+      "defaultValue": "2025-08-07"
+    },
+    "chatCapacityK": {
+      "type": "int",
+      "defaultValue": 20,
+      "metadata": {
+        "description": "Chat model capacity in thousands of tokens per minute."
+      }
+    },
+    "embeddingModelName": {
+      "type": "string",
+      "defaultValue": "text-embedding-3-small"
+    },
+    "embeddingModelVersion": {
+      "type": "string",
+      "defaultValue": "1"
+    },
+    "embeddingDimensions": {
+      "type": "int",
+      "defaultValue": 1536
+    },
+    "embeddingCapacityK": {
+      "type": "int",
+      "defaultValue": 20,
+      "metadata": {
+        "description": "Embedding model capacity in thousands of tokens per minute."
       }
     },
     "backendSecret": {
@@ -98,7 +164,11 @@
     "storageTableDataContributorRoleId": "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3",
     "monitoringMetricsPublisherRoleId": "3913510d-42f4-4e42-8a64-420c390055eb",
     "cosmosDataContributorRoleId": "00000000-0000-0000-0000-000000000002",
-    "cosmosDataReaderRoleId": "00000000-0000-0000-0000-000000000001"
+    "cosmosDataReaderRoleId": "00000000-0000-0000-0000-000000000001",
+    "openAiUserRoleId": "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd",
+    "openAiName": "[format('oai-{0}-{1}', variables('prefix'), variables('token'))]",
+    "chatDeploymentName": "chat",
+    "embeddingDeploymentName": "embedding"
   },
   "resources": [
     {
@@ -253,7 +323,7 @@
     },
     {
       "type": "Microsoft.DocumentDB/databaseAccounts",
-      "apiVersion": "2024-05-15",
+      "apiVersion": "2024-11-15",
       "name": "[variables('cosmosName')]",
       "location": "[parameters('location')]",
       "kind": "GlobalDocumentDB",
@@ -272,6 +342,9 @@
         "capabilities": [
           {
             "name": "EnableServerless"
+          },
+          {
+            "name": "EnableNoSQLVectorSearch"
           }
         ],
         "disableLocalAuth": true,
@@ -281,7 +354,7 @@
     },
     {
       "type": "Microsoft.DocumentDB/databaseAccounts/sqlDatabases",
-      "apiVersion": "2024-05-15",
+      "apiVersion": "2024-11-15",
       "name": "[format('{0}/{1}', variables('cosmosName'), parameters('cosmosDatabaseName'))]",
       "properties": {
         "resource": {
@@ -294,7 +367,7 @@
     },
     {
       "type": "Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers",
-      "apiVersion": "2024-05-15",
+      "apiVersion": "2024-11-15",
       "name": "[format('{0}/{1}/{2}', variables('cosmosName'), parameters('cosmosDatabaseName'), parameters('cosmosContainerName'))]",
       "properties": {
         "resource": {
@@ -312,8 +385,144 @@
       ]
     },
     {
+      "type": "Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers",
+      "apiVersion": "2024-11-15",
+      "name": "[format('{0}/{1}/{2}', variables('cosmosName'), parameters('cosmosDatabaseName'), parameters('kbContainerName'))]",
+      "properties": {
+        "resource": {
+          "id": "[parameters('kbContainerName')]",
+          "partitionKey": {
+            "paths": [
+              "/id"
+            ],
+            "kind": "Hash"
+          },
+          "vectorEmbeddingPolicy": {
+            "vectorEmbeddings": [
+              {
+                "path": "/embedding",
+                "dataType": "float32",
+                "dimensions": "[parameters('embeddingDimensions')]",
+                "distanceFunction": "cosine"
+              }
+            ]
+          },
+          "indexingPolicy": {
+            "indexingMode": "consistent",
+            "automatic": true,
+            "includedPaths": [
+              {
+                "path": "/*"
+              }
+            ],
+            "excludedPaths": [
+              {
+                "path": "/\"_etag\"/?"
+              },
+              {
+                "path": "/embedding/*"
+              }
+            ],
+            "vectorIndexes": [
+              {
+                "path": "/embedding",
+                "type": "quantizedFlat"
+              }
+            ]
+          }
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.DocumentDB/databaseAccounts/sqlDatabases', variables('cosmosName'), parameters('cosmosDatabaseName'))]",
+        "[resourceId('Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers', variables('cosmosName'), parameters('cosmosDatabaseName'), parameters('cosmosContainerName'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.CognitiveServices/accounts",
+      "apiVersion": "2024-10-01",
+      "name": "[variables('openAiName')]",
+      "location": "[parameters('openAiLocation')]",
+      "kind": "OpenAI",
+      "sku": {
+        "name": "S0"
+      },
+      "properties": {
+        "customSubDomainName": "[variables('openAiName')]",
+        "disableLocalAuth": true,
+        "publicNetworkAccess": "Enabled"
+      }
+    },
+    {
+      "type": "Microsoft.CognitiveServices/accounts/deployments",
+      "apiVersion": "2024-10-01",
+      "name": "[format('{0}/{1}', variables('openAiName'), variables('embeddingDeploymentName'))]",
+      "sku": {
+        "name": "GlobalStandard",
+        "capacity": "[parameters('embeddingCapacityK')]"
+      },
+      "properties": {
+        "model": {
+          "format": "OpenAI",
+          "name": "[parameters('embeddingModelName')]",
+          "version": "[parameters('embeddingModelVersion')]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiName'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.CognitiveServices/accounts/deployments",
+      "apiVersion": "2024-10-01",
+      "name": "[format('{0}/{1}', variables('openAiName'), variables('chatDeploymentName'))]",
+      "sku": {
+        "name": "GlobalStandard",
+        "capacity": "[parameters('chatCapacityK')]"
+      },
+      "properties": {
+        "model": {
+          "format": "OpenAI",
+          "name": "[parameters('chatModelName')]",
+          "version": "[parameters('chatModelVersion')]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiName'))]",
+        "[resourceId('Microsoft.CognitiveServices/accounts/deployments', variables('openAiName'), variables('embeddingDeploymentName'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.CognitiveServices/accounts', variables('openAiName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), variables('openAiUserRoleId'))]",
+      "scope": "[format('Microsoft.CognitiveServices/accounts/{0}', variables('openAiName'))]",
+      "properties": {
+        "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('openAiUserRoleId'))]",
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName'))]",
+        "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiName'))]"
+      ]
+    },
+    {
+      "condition": "[not(empty(parameters('deployerPrincipalId')))]",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.CognitiveServices/accounts', variables('openAiName')), parameters('deployerPrincipalId'), variables('openAiUserRoleId'))]",
+      "scope": "[format('Microsoft.CognitiveServices/accounts/{0}', variables('openAiName'))]",
+      "properties": {
+        "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('openAiUserRoleId'))]",
+        "principalId": "[parameters('deployerPrincipalId')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.CognitiveServices/accounts', variables('openAiName'))]"
+      ]
+    },
+    {
       "type": "Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments",
-      "apiVersion": "2024-05-15",
+      "apiVersion": "2024-11-15",
       "name": "[format('{0}/{1}', variables('cosmosName'), guid(resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), variables('cosmosDataContributorRoleId')))]",
       "properties": {
         "roleDefinitionId": "[resourceId('Microsoft.DocumentDB/databaseAccounts/sqlRoleDefinitions', variables('cosmosName'), variables('cosmosDataContributorRoleId'))]",
@@ -326,13 +535,27 @@
       ]
     },
     {
-      "condition": "[not(empty(parameters('dataViewerPrincipalId')))]",
+      "condition": "[not(empty(parameters('deployerPrincipalId')))]",
       "type": "Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments",
-      "apiVersion": "2024-05-15",
-      "name": "[format('{0}/{1}', variables('cosmosName'), guid(resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName')), parameters('dataViewerPrincipalId'), variables('cosmosDataReaderRoleId')))]",
+      "apiVersion": "2024-11-15",
+      "name": "[format('{0}/{1}', variables('cosmosName'), guid(resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName')), parameters('deployerPrincipalId'), variables('cosmosDataContributorRoleId')))]",
+      "properties": {
+        "roleDefinitionId": "[resourceId('Microsoft.DocumentDB/databaseAccounts/sqlRoleDefinitions', variables('cosmosName'), variables('cosmosDataContributorRoleId'))]",
+        "principalId": "[parameters('deployerPrincipalId')]",
+        "scope": "[resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName'))]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName'))]"
+      ]
+    },
+    {
+      "condition": "[and(not(empty(parameters('viewerPrincipalId'))), not(equals(parameters('viewerPrincipalId'), parameters('deployerPrincipalId'))))]",
+      "type": "Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments",
+      "apiVersion": "2024-11-15",
+      "name": "[format('{0}/{1}', variables('cosmosName'), guid(resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName')), parameters('viewerPrincipalId'), variables('cosmosDataReaderRoleId')))]",
       "properties": {
         "roleDefinitionId": "[resourceId('Microsoft.DocumentDB/databaseAccounts/sqlRoleDefinitions', variables('cosmosName'), variables('cosmosDataReaderRoleId'))]",
-        "principalId": "[parameters('dataViewerPrincipalId')]",
+        "principalId": "[parameters('viewerPrincipalId')]",
         "scope": "[resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName'))]"
       },
       "dependsOn": [
@@ -410,12 +633,19 @@
         "AzureWebJobsStorage__clientId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), '2023-01-31').clientId]",
         "APPLICATIONINSIGHTS_CONNECTION_STRING": "[reference(resourceId('Microsoft.Insights/components', variables('appInsightsName')), '2020-02-02').ConnectionString]",
         "APPLICATIONINSIGHTS_AUTHENTICATION_STRING": "[format('ClientId={0};Authorization=AAD', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), '2023-01-31').clientId)]",
-        "COSMOS__accountEndpoint": "[reference(resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName')), '2024-05-15').documentEndpoint]",
+        "COSMOS__accountEndpoint": "[reference(resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName')), '2024-11-15').documentEndpoint]",
         "COSMOS__credential": "managedidentity",
         "COSMOS__clientId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), '2023-01-31').clientId]",
         "COSMOS_DATABASE": "[parameters('cosmosDatabaseName')]",
         "COSMOS_CONTAINER": "[parameters('cosmosContainerName')]",
-        "APIM_SHARED_SECRET": "[parameters('backendSecret')]"
+        "APIM_SHARED_SECRET": "[parameters('backendSecret')]",
+        "AZURE_CLIENT_ID": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), '2023-01-31').clientId]",
+        "COSMOS_ENDPOINT": "[reference(resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName')), '2024-11-15').documentEndpoint]",
+        "KB_CONTAINER": "[parameters('kbContainerName')]",
+        "AZURE_OPENAI_ENDPOINT": "[reference(resourceId('Microsoft.CognitiveServices/accounts', variables('openAiName')), '2024-10-01').endpoint]",
+        "AZURE_OPENAI_CHAT_DEPLOYMENT": "[variables('chatDeploymentName')]",
+        "AZURE_OPENAI_EMBEDDING_DEPLOYMENT": "[variables('embeddingDeploymentName')]",
+        "RAG_TOP_K": "4"
       },
       "dependsOn": [
         "[resourceId('Microsoft.Web/sites', variables('functionAppName'))]",
@@ -424,7 +654,9 @@
         "[resourceId('Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments', variables('cosmosName'), guid(resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), variables('cosmosDataContributorRoleId')))]",
         "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts', variables('storageName')), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Storage/storageAccounts', variables('storageName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), variables('storageBlobDataOwnerRoleId')))]",
         "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts', variables('storageName')), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Storage/storageAccounts', variables('storageName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), variables('storageQueueDataContributorRoleId')))]",
-        "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts', variables('storageName')), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Storage/storageAccounts', variables('storageName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), variables('storageTableDataContributorRoleId')))]"
+        "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts', variables('storageName')), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Storage/storageAccounts', variables('storageName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('identityName')), variables('storageTableDataContributorRoleId')))]",
+        "[resourceId('Microsoft.CognitiveServices/accounts/deployments', variables('openAiName'), variables('chatDeploymentName'))]",
+        "[resourceId('Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers', variables('cosmosName'), parameters('cosmosDatabaseName'), parameters('kbContainerName'))]"
       ]
     },
     {
@@ -530,18 +762,49 @@
       ]
     },
     {
+      "type": "Microsoft.ApiManagement/service/apis/operations",
+      "apiVersion": "2022-08-01",
+      "name": "[format('{0}/{1}/ask', variables('apimName'), variables('apiName'))]",
+      "properties": {
+        "displayName": "Ask the assistant",
+        "method": "POST",
+        "urlTemplate": "/ask",
+        "request": {
+          "representations": [
+            {
+              "contentType": "application/json"
+            }
+          ]
+        },
+        "responses": [
+          {
+            "statusCode": 200,
+            "description": "Answer with sources"
+          },
+          {
+            "statusCode": 400,
+            "description": "Invalid question"
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.ApiManagement/service/apis', variables('apimName'), variables('apiName'))]"
+      ]
+    },
+    {
       "type": "Microsoft.ApiManagement/service/apis/policies",
       "apiVersion": "2022-08-01",
       "name": "[format('{0}/{1}/policy', variables('apimName'), variables('apiName'))]",
       "properties": {
         "format": "rawxml",
-        "value": "<policies>\n  <inbound>\n    <base />\n    <cors allow-credentials=\"false\" terminate-unmatched-request=\"true\">\n      <allowed-origins>\n        <origin>{{website-origin}}</origin>\n      </allowed-origins>\n      <allowed-methods preflight-result-max-age=\"600\">\n        <method>POST</method>\n        <method>OPTIONS</method>\n      </allowed-methods>\n      <allowed-headers>\n        <header>Content-Type</header>\n        <header>Ocp-Apim-Subscription-Key</header>\n      </allowed-headers>\n    </cors>\n    <rate-limit calls=\"{{max-calls-per-minute}}\" renewal-period=\"60\" />\n    <set-backend-service backend-id=\"function-backend\" />\n  </inbound>\n  <backend>\n    <base />\n  </backend>\n  <outbound>\n    <base />\n    <set-header name=\"X-Powered-By\" exists-action=\"delete\" />\n  </outbound>\n  <on-error>\n    <base />\n  </on-error>\n</policies>"
+        "value": "[concat('<policies>\n  <inbound>\n    <base />\n    <cors allow-credentials=\"false\" terminate-unmatched-request=\"true\">\n      <allowed-origins>\n        <origin>{{website-origin}}</origin>\n        <origin>{{custom-origin}}</origin>', join(map(parameters('websiteCustomOrigins'), lambda('origin', concat('\n        <origin>', replace(replace(replace(lambdaVariables('origin'), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '</origin>'))), ''), '\n      </allowed-origins>\n      <allowed-methods preflight-result-max-age=\"600\">\n        <method>POST</method>\n        <method>OPTIONS</method>\n      </allowed-methods>\n      <allowed-headers>\n        <header>Content-Type</header>\n        <header>Ocp-Apim-Subscription-Key</header>\n      </allowed-headers>\n    </cors>\n    <rate-limit calls=\"{{max-calls-per-minute}}\" renewal-period=\"60\" />\n    <set-backend-service backend-id=\"function-backend\" />\n  </inbound>\n  <backend>\n    <base />\n  </backend>\n  <outbound>\n    <base />\n    <set-header name=\"X-Powered-By\" exists-action=\"delete\" />\n  </outbound>\n  <on-error>\n    <base />\n  </on-error>\n</policies>')]"
       },
       "dependsOn": [
         "[resourceId('Microsoft.ApiManagement/service/apis', variables('apimName'), variables('apiName'))]",
         "[resourceId('Microsoft.ApiManagement/service/backends', variables('apimName'), 'function-backend')]",
         "[resourceId('Microsoft.ApiManagement/service/namedValues', variables('apimName'), 'website-origin')]",
-        "[resourceId('Microsoft.ApiManagement/service/namedValues', variables('apimName'), 'max-calls-per-minute')]"
+        "[resourceId('Microsoft.ApiManagement/service/namedValues', variables('apimName'), 'max-calls-per-minute')]",
+        "[resourceId('Microsoft.ApiManagement/service/namedValues', variables('apimName'), 'custom-origin')]"
       ]
     },
     {
@@ -566,6 +829,20 @@
         "displayName": "website-origin",
         "secret": false,
         "value": "[if(endsWith(reference(resourceId('Microsoft.Storage/storageAccounts', variables('webStorageName')), '2023-05-01').primaryEndpoints.web, '/'), substring(reference(resourceId('Microsoft.Storage/storageAccounts', variables('webStorageName')), '2023-05-01').primaryEndpoints.web, 0, sub(length(reference(resourceId('Microsoft.Storage/storageAccounts', variables('webStorageName')), '2023-05-01').primaryEndpoints.web), 1)), reference(resourceId('Microsoft.Storage/storageAccounts', variables('webStorageName')), '2023-05-01').primaryEndpoints.web)]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.ApiManagement/service', variables('apimName'))]",
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('webStorageName'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.ApiManagement/service/namedValues",
+      "apiVersion": "2022-08-01",
+      "name": "[format('{0}/custom-origin', variables('apimName'))]",
+      "properties": {
+        "displayName": "custom-origin",
+        "secret": false,
+        "value": "[if(empty(parameters('customDomainOrigin')), if(endsWith(reference(resourceId('Microsoft.Storage/storageAccounts', variables('webStorageName')), '2023-05-01').primaryEndpoints.web, '/'), substring(reference(resourceId('Microsoft.Storage/storageAccounts', variables('webStorageName')), '2023-05-01').primaryEndpoints.web, 0, sub(length(reference(resourceId('Microsoft.Storage/storageAccounts', variables('webStorageName')), '2023-05-01').primaryEndpoints.web), 1)), reference(resourceId('Microsoft.Storage/storageAccounts', variables('webStorageName')), '2023-05-01').primaryEndpoints.web), parameters('customDomainOrigin'))]"
       },
       "dependsOn": [
         "[resourceId('Microsoft.ApiManagement/service', variables('apimName'))]",
@@ -614,6 +891,22 @@
     "cosmosAccountName": {
       "type": "string",
       "value": "[variables('cosmosName')]"
+    },
+    "cosmosEndpoint": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.DocumentDB/databaseAccounts', variables('cosmosName')), '2024-11-15').documentEndpoint]"
+    },
+    "askEndpoint": {
+      "type": "string",
+      "value": "[format('{0}/api/ask', reference(resourceId('Microsoft.ApiManagement/service', variables('apimName')), '2022-08-01').gatewayUrl)]"
+    },
+    "openAiEndpoint": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.CognitiveServices/accounts', variables('openAiName')), '2024-10-01').endpoint]"
+    },
+    "openAiName": {
+      "type": "string",
+      "value": "[variables('openAiName')]"
     }
   }
 }
