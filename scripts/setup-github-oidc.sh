@@ -22,7 +22,13 @@ CLIENT_ID=$(az identity show -g "$RG" -n "$ID_NAME" --query clientId -o tsv)
 PRINCIPAL_ID=$(az identity show -g "$RG" -n "$ID_NAME" --query principalId -o tsv)
 
 echo "2/4 Trust GitHub: deploys from the 'production' environment, previews from pull requests"
-for pair in "github-production:repo:${REPO}:environment:production" "github-pull-requests:repo:${REPO}:pull_request"; do
+PAIRS=("github-production:repo:${REPO}:environment:production" "github-pull-requests:repo:${REPO}:pull_request")
+# GitHub may send subjects with immutable IDs (repo:owner@ownerId/name@repoId:...); trust that form too.
+REPO_IDS=$(gh api "repos/$REPO" --jq '"\(.owner.login)@\(.owner.id)/\(.name)@\(.id)"' 2>/dev/null || echo "")
+if [ -n "$REPO_IDS" ]; then
+  PAIRS+=("github-production-ids:repo:${REPO_IDS}:environment:production" "github-pull-requests-ids:repo:${REPO_IDS}:pull_request")
+fi
+for pair in "${PAIRS[@]}"; do
   name="${pair%%:*}"; subject="${pair#*:}"
   az identity federated-credential create -g "$RG" --identity-name "$ID_NAME" -n "$name" \
     --issuer https://token.actions.githubusercontent.com --subject "$subject" \
