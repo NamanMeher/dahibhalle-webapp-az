@@ -6,6 +6,7 @@
 # Optional environment variables (set by the GitHub workflow):
 #   DEPLOYER_PRINCIPAL_ID  object ID of the identity running this script (default: the signed-in user)
 #   VIEWER_PRINCIPAL_ID    object ID of a person who gets read-only access to Cosmos DB data
+#   OPENAI_LOCATION        region for Azure OpenAI if <region> lacks Global Standard models (e.g. southindia)
 #
 # Usage: ./deploy.sh <resource-group> <region> <publisher-email> [name-prefix] [custom-domain-origin] [extra-origins-json]
 # Example: ./deploy.sh rg-contact-form eastus you@example.com form https://www.example.com '["https://example.com"]'
@@ -27,7 +28,8 @@ ME="${DEPLOYER_PRINCIPAL_ID:-$(az ad signed-in-user show --query id -o tsv 2>/de
 VIEWER="${VIEWER_PRINCIPAL_ID:-}"
 deploy() {
   az deployment group create -g "$RG" -n main --template-file infra/azuredeploy.json \
-    --parameters namePrefix="$PREFIX" publisherEmail="$EMAIL" deployerPrincipalId="$ME" viewerPrincipalId="$VIEWER" customDomainOrigin="$ORIGIN" websiteCustomOrigins="$CUSTOM_ORIGINS" -o none
+    --parameters namePrefix="$PREFIX" publisherEmail="$EMAIL" deployerPrincipalId="$ME" viewerPrincipalId="$VIEWER" customDomainOrigin="$ORIGIN" websiteCustomOrigins="$CUSTOM_ORIGINS" \
+    ${OPENAI_LOCATION:+"openAiLocation=$OPENAI_LOCATION"} -o none
 }
 if ! deploy; then
   echo "   Deployment failed. If the error mentions vector search or vectorEmbeddingPolicy, Cosmos DB is still"

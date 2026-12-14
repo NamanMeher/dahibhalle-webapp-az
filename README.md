@@ -56,6 +56,10 @@ add the rest as a JSON array in the `WEBSITE_CUSTOM_ORIGINS` repository variable
 `CUSTOM_DOMAIN_ORIGIN=https://www.dahibhalle.com` and `WEBSITE_CUSTOM_ORIGINS=["https://dahibhalle.com"]`.
 Manual deploys take the same array as the sixth argument of `deploy.sh`.
 
+If your region has no Global Standard deployments of the chat and embedding models (e.g. `centralindia`), set the
+`OPENAI_LOCATION` repository variable (or environment variable for manual deploys) to a region that does, e.g. `southindia`.
+Only the Azure OpenAI account goes there; everything else stays in the resource group's region.
+
 ## Day-to-day
 
 1. Create a branch, change code or `data/knowledge-base.json`, push, open a pull request.
